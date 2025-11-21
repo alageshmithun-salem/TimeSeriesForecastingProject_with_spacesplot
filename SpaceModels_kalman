@@ -1,0 +1,446 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import time
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+from scipy.linalg import inv
+from tqdm import trange
+
+
+def rmse(y_true, y_pred):
+    return np.sqrt(np.mean((y_true - y_pred) ** 2))
+
+def mae(y_true, y_pred):
+    return np.mean(np.abs(y_true - y_pred))
+
+def mape(y_true, y_pred):
+    # avoid divide-by-zero problems
+    denom = np.where(np.abs(y_true) < 1e-8, 1e-8, np.abs(y_true))
+    return np.mean(np.abs((y_true - y_pred) / denom)) * 100
+
+# -----------------------------
+# 1) Data generation
+# -----------------------------
+def generate_multivariate_series(n_obs=800, seed=42, freq=12):
+
+    np.random.seed(seed)
+    t = np.arange(n_obs)
+    dt = 1.0
+    
+    omega = 2 * np.pi / freq
+    F = np.array([
+        [1.0, 1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, np.cos(omega), -np.sin(omega)],
+        [0.0, 0.0, np.sin(omega),  np.cos(omega)]
+    ])
+    
+    q_level = 0.02
+    q_slope = 0.005
+    q_season = 0.01
+    Q_true = np.diag([q_level, q_slope, q_season, q_season])
+
+    
+    H = np.array([
+        [1.0, 0.0, 0.8, 0.4],   
+        [0.7, 0.02, -0.3, 0.6]  
+    ])
+
+    
+    R_true = np.array([[0.5, 0.1],
+                       [0.1, 0.6]])
+
+    
+    x = np.zeros((4,))
+    x[0] = 10.0  
+    x[1] = 0.05  
+    x[2] = 1.0   
+    x[3] = 0.0   
+
+    states = np.zeros((n_obs, 4))
+    observations = np.zeros((n_obs, 2))
+    for i in range(n_obs):
+        
+        w = np.random.multivariate_normal(np.zeros(4), Q_true)
+        x = F.dot(x) + w
+        states[i] = x
+        v = np.random.multivariate_normal(np.zeros(2), R_true)
+        y = H.dot(x) + v
+        observations[i] = y
+
+    # Build a pandas DataFrame
+    idx = pd.date_range(start='2000-01-01', periods=n_obs, freq='M')
+    df = pd.DataFrame(observations, index=idx, columns=['series_1', 'series_2'])
+    return df, states, F, H, Q_true, R_true
+
+
+def fit_sarima_and_forecast(series, train_end, order=(1,1,1), seasonal_order=(1,1,1,12), steps=24):
+    """
+    Fit SARIMAX to a single series (series passed as pandas Series).
+    Returns fitted model and forecast (mean and conf_int).
+    """
+    model = SARIMAX(series[:train_end], order=order, seasonal_order=seasonal_order,
+                    enforce_stationarity=False, enforce_invertibility=False)
+    results = model.fit(disp=False)
+    forecast_res = results.get_forecast(steps=steps)
+    forecast_mean = forecast_res.predicted_mean
+    conf_int = forecast_res.conf_int()
+    return results, forecast_mean, conf_int
+
+
+def kalman_filter(Y, F, H, Q, R, x0, P0):
+    
+    T = Y.shape[0]
+    n = F.shape[0]
+    m = Y.shape[1]
+    x_pred = np.zeros((T, n))      # posterior (after update)
+    P_filt = np.zeros((T, n, n))
+    x_prior = np.zeros((T, n))     # prior (before update)
+    P_prior = np.zeros((T, n, n))
+
+    x_prev = x0.copy()
+    P_prev = P0.copy()
+
+    for t in range(T):
+        # Predict
+        x_prior_t = F.dot(x_prev)
+        P_prior_t = F.dot(P_prev).dot(F.T) + Q
+        # Update
+        y_t = Y[t]
+        # innovation
+        S = H.dot(P_prior_t).dot(H.T) + R
+        K = P_prior_t.dot(H.T).dot(inv(S))
+        y_pred = H.dot(x_prior_t)
+        x_curr = x_prior_t + K.dot(y_t - y_pred)
+        P_curr = (np.eye(n) - K.dot(H)).dot(P_prior_t)
+
+        # Save
+        x_prior[t] = x_prior_t
+        P_prior[t] = P_prior_t
+        x_pred[t] = x_curr
+        P_filt[t] = P_curr
+
+        # step
+        x_prev = x_curr
+        P_prev = P_curr
+
+    return {
+        'x_filt': x_pred,
+        'P_filt': P_filt,
+        'x_prior': x_prior,
+        'P_prior': P_prior
+    }
+
+def rts_smoother(filter_res, F):
+    """
+    Rauch-Tung-Striebel smoother for the Kalman filter outputs.
+    filter_res: dict returned from kalman_filter
+    """
+    x_filt = filter_res['x_filt']
+    P_filt = filter_res['P_filt']
+    x_prior = filter_res['x_prior']
+    P_prior = filter_res['P_prior']
+    T, n = x_filt.shape
+    x_smooth = np.zeros_like(x_filt)
+    P_smooth = np.zeros_like(P_filt)
+
+    x_smooth[-1] = x_filt[-1]
+    P_smooth[-1] = P_filt[-1]
+
+    for t in range(T - 2, -1, -1):
+        P_f = P_filt[t]
+        P_p1 = P_prior[t + 1]
+        C = P_f.dot(F.T).dot(inv(P_p1))
+        x_smooth[t] = x_filt[t] + C.dot(x_smooth[t + 1] - x_prior[t + 1])
+        P_smooth[t] = P_f + C.dot(P_smooth[t + 1] - P_p1).dot(C.T)
+
+    return x_smooth, P_smooth
+
+# -----------------------------
+# 4) EM to estimate Q, R (and optionally x0,P0)
+# -----------------------------
+def em_estimate(Y, F, H, Q_init, R_init, x0_init, P0_init, n_iter=30, tol=1e-6, verbose=True):
+    """
+    EM algorithm to estimate Q and R for linear Gaussian SSM.
+    - E step: run Kalman filter and RTS smoother to get expectations
+    - M step: update Q and R using smoothed state covariances & cross-covariances
+
+    Returns estimated Q,R,x0,P0, and history.
+    """
+    n = F.shape[0]
+    m = Y.shape[1]
+    T = Y.shape[0]
+
+    Q = Q_init.copy()
+    R = R_init.copy()
+    x0 = x0_init.copy()
+    P0 = P0_init.copy()
+
+    last_ll = -np.inf
+    history = {'Q': [], 'R': []}
+
+    for it in range(n_iter):
+        # E-step
+        filt = kalman_filter(Y, F, H, Q, R, x0, P0)
+        x_smooth, P_smooth = rts_smoother(filt, F)
+        # compute cross-covariances J_t = E[x_t x_{t-1}^T]
+        J = np.zeros((T - 1, n, n))
+        for t in range(T - 1):
+            P_filt_t = filt['P_filt'][t]
+            P_prior_t1 = filt['P_prior'][t + 1]
+            # smoother gain C_t
+            C = P_filt_t.dot(F.T).dot(inv(P_prior_t1))
+            J[t] = P_smooth[t + 1].dot(C.T)  # alternative form
+        # M-step
+        # Update Q:
+        numer = np.zeros((n, n))
+        for t in range(T - 1):
+            xt = x_smooth[t + 1][:, None]
+            xtm = x_smooth[t][:, None]
+            numer += P_smooth[t + 1] + xt.dot(xt.T) - F.dot(J[t].T) - J[t].dot(F.T)
+        denom = T - 1
+        Q_new = numer / denom
+
+        # Update R:
+        residual_sum = np.zeros((m, m))
+        for t in range(T):
+            yt = Y[t][:, None]
+            Hx = H.dot(x_smooth[t])[:, None]
+            residual_sum += (yt - Hx).dot((yt - Hx).T) + H.dot(P_smooth[t]).dot(H.T)
+        R_new = residual_sum / T
+
+        # Update initial state (simple)
+        x0 = x_smooth[0]
+        P0 = P_smooth[0]
+
+        # symmetry fixes & numerical stability
+        Q_new = 0.5 * (Q_new + Q_new.T)
+        R_new = 0.5 * (R_new + R_new.T)
+        # small floor
+        Q_new += np.eye(n) * 1e-9
+        R_new += np.eye(m) * 1e-9
+
+        # store and step
+        history['Q'].append(Q_new.copy())
+        history['R'].append(R_new.copy())
+
+        # check convergence by relative change
+        diff = np.linalg.norm(Q_new - Q) + np.linalg.norm(R_new - R)
+        Q, R = Q_new, R_new
+
+        if verbose:
+            print(f"EM iter {it+1}/{n_iter}, change={diff:.6e}")
+        if diff < tol:
+            break
+
+    return Q, R, x0, P0, history
+
+
+def ssm_forecast_multistep(x_last, P_last, F, H, Q, R, steps):
+    """
+    Multi-step ahead forecast of observations using the SSM with known parameters.
+    Returns forecasted observation means and covariances for each step.
+    """
+    n = x_last.shape[0]
+    m = H.shape[0]
+    forecasts_mean = np.zeros((steps, m))
+    forecasts_cov = np.zeros((steps, m, m))
+    x_prev = x_last.copy()
+    P_prev = P_last.copy()
+    for h in range(steps):
+        # Predict next state
+        x_prior = F.dot(x_prev)
+        P_prior = F.dot(P_prev).dot(F.T) + Q
+        # Predict observation
+        y_mean = H.dot(x_prior)
+        S = H.dot(P_prior).dot(H.T) + R
+        forecasts_mean[h] = y_mean
+        forecasts_cov[h] = S
+        # step forward (assume no update since forecasting)
+        x_prev = x_prior
+        P_prev = P_prior
+    return forecasts_mean, forecasts_cov
+
+
+def run_experiment():
+    # Generate data
+    df, states, F_true, H_true, Q_true, R_true = generate_multivariate_series(n_obs=800, seed=123, freq=12)
+    print("Generated data shape:", df.shape)
+    df.plot(title="Generated multivariate time series", figsize=(10,4))
+    plt.tight_layout()
+    plt.savefig("generated_data.png", dpi=150)
+    plt.close()
+
+    # Use series_1 as primary for SARIMA benchmark
+    series = df['series_1']
+    n_total = len(series)
+    train_size = int(n_total * 0.8)
+    test_size = n_total - train_size
+    steps = min(24, test_size)  # forecast horizon for multi-step evaluation
+
+    # Fit SARIMA on training portion and forecast
+    sarima_order = (1, 1, 1)
+    seasonal_order = (1, 1, 1, 12)
+    t0 = time.time()
+    sarima_res, sarima_forecast_mean, sarima_conf = fit_sarima_and_forecast(series, train_end=train_size,
+                                                                           order=sarima_order,
+                                                                           seasonal_order=seasonal_order,
+                                                                           steps=steps)
+    sarima_time = time.time() - t0
+    sarima_forecast_mean.index = series.index[train_size:train_size+steps]
+    
+    def rolling_one_step_sarima(series, train_size, steps):
+        preds = []
+        for i in range(steps):
+            end = train_size + i
+            model = SARIMAX(series[:end], order=sarima_order, seasonal_order=seasonal_order,
+                            enforce_stationarity=False, enforce_invertibility=False)
+            res = model.fit(disp=False)
+            p = res.get_forecast(steps=1).predicted_mean.iloc[0]
+            preds.append(p)
+        return np.array(preds)
+    t0 = time.time()
+    sarima_one_step_preds = rolling_one_step_sarima(series, train_size, steps)
+    sarima_one_step_time = time.time() - t0
+
+    # -- SSM + Kalman Filter
+    # Use both series observations
+    Y = df[['series_1', 'series_2']].values
+    Y_train = Y[:train_size]
+    Y_test = Y[train_size:train_size+steps]
+
+    n = F_true.shape[0]
+    m = H_true.shape[0]
+    # Initialize Q and R (rough guesses)
+    Q_init = np.eye(n) * 0.1
+    R_init = np.eye(m) * 0.5
+    x0_init = np.zeros(n)
+    P0_init = np.eye(n) * 1.0
+
+    print("Starting EM to estimate Q and R (this may take a bit)...")
+    t0 = time.time()
+    Q_est, R_est, x0_est, P0_est, history = em_estimate(Y_train, F_true, H_true, Q_init, R_init, x0_init, P0_init,
+                                                        n_iter=40, tol=1e-5, verbose=True)
+    em_time = time.time() - t0
+    print("EM completed. Time: {:.2f} sec".format(em_time))
+    print("Estimated Q:\n", Q_est)
+    print("Estimated R:\n", R_est)
+
+    # Run Kalman filter on full training set with estimated params
+    filt_res = kalman_filter(Y_train, F_true, H_true, Q_est, R_est, x0_est, P0_est)
+    x_last = filt_res['x_filt'][-1]
+    P_last = filt_res['P_filt'][-1]
+    # One-step-ahead predictions (rolling): use filter and update as we move through test set
+    ssm_one_step_preds = []
+    x_prev = x_last.copy()
+    P_prev = P_last.copy()
+    t0 = time.time()
+    for i in range(steps):
+        
+        x_prior = F_true.dot(x_prev)
+        P_prior = F_true.dot(P_prev).dot(F_true.T) + Q_est
+        y_mean = H_true.dot(x_prior)
+        ssm_one_step_preds.append(y_mean)
+        
+        S = H_true.dot(P_prior).dot(H_true.T) + R_est
+        K = P_prior.dot(H_true.T).dot(inv(S))
+        x_post = x_prior + K.dot(Y_test[i] - H_true.dot(x_prior))
+        P_post = (np.eye(n) - K.dot(H_true)).dot(P_prior)
+        x_prev = x_post
+        P_prev = P_post
+    ssm_one_step_time = time.time() - t0
+    ssm_one_step_preds = np.array(ssm_one_step_preds)  # shape steps x m
+
+    # Multi-step forecasts from last filtered state (no future updates)
+    ssm_fore_mean, ssm_fore_cov = ssm_forecast_multistep(x_last, P_last, F_true, H_true, Q_est, R_est, steps=steps)
+
+    # Evaluate metrics for primary series (series_1)
+    # SARIMA: use sarima_one_step_preds (series level)
+    y_true = df['series_1'].values[train_size:train_size+steps]
+    sarima_1s_rmse = rmse(y_true, sarima_one_step_preds)
+    sarima_1s_mae = mae(y_true, sarima_one_step_preds)
+    sarima_1s_mape = mape(y_true, sarima_one_step_preds)
+
+    # SSM one-step (use column 0)
+    ssm_1s_preds_series1 = ssm_one_step_preds[:, 0]
+    ssm_1s_rmse = rmse(y_true, ssm_1s_preds_series1)
+    ssm_1s_mae = mae(y_true, ssm_1s_preds_series1)
+    ssm_1s_mape = mape(y_true, ssm_1s_preds_series1)
+
+    # Multi-step forecast comparison (for horizon steps)
+    sarima_ms_preds = sarima_forecast_mean.values[:steps]
+    ssm_ms_preds = ssm_fore_mean[:, 0]
+
+    sarima_ms_rmse = rmse(y_true, sarima_ms_preds)
+    sarima_ms_mae = mae(y_true, sarima_ms_preds)
+    sarima_ms_mape = mape(y_true, sarima_ms_preds)
+
+    ssm_ms_rmse = rmse(y_true, ssm_ms_preds)
+    ssm_ms_mae = mae(y_true, ssm_ms_preds)
+    ssm_ms_mape = mape(y_true, ssm_ms_preds)
+
+    # Print results
+    print("\n--- One-step-ahead (rolling) on test horizon ---")
+    print(f"SARIMA  : RMSE={sarima_1s_rmse:.4f}, MAE={sarima_1s_mae:.4f}, MAPE={sarima_1s_mape:.2f}%")
+    print(f"SSM-KF  : RMSE={ssm_1s_rmse:.4f}, MAE={ssm_1s_mae:.4f}, MAPE={ssm_1s_mape:.2f}%")
+    print("\n--- Multi-step-ahead (direct forecasts) ---")
+    print(f"SARIMA  : RMSE={sarima_ms_rmse:.4f}, MAE={sarima_ms_mae:.4f}, MAPE={sarima_ms_mape:.2f}%")
+    print(f"SSM-KF  : RMSE={ssm_ms_rmse:.4f}, MAE={ssm_ms_mae:.4f}, MAPE={ssm_ms_mape:.2f}%")
+
+    print("\nTimings:")
+    print(f"SARIMA fit forecast time (one-shot): {sarima_time:.2f}s, rolling one-step time: {sarima_one_step_time:.2f}s")
+    print(f"EM estimation time: {em_time:.2f}s, SSM one-step rolling time: {ssm_one_step_time:.2f}s")
+
+    # Save forecast plots
+    idx_test = df.index[train_size:train_size+steps]
+    plt.figure(figsize=(10, 4))
+    plt.plot(df.index[:train_size], df['series_1'][:train_size], label='Train series_1')
+    plt.plot(idx_test, df['series_1'][train_size:train_size+steps], label='Test series_1', marker='o')
+    plt.plot(idx_test, sarima_one_step_preds, label='SARIMA one-step preds', linestyle='--')
+    plt.plot(idx_test, ssm_1s_preds_series1, label='SSM KF one-step preds', linestyle='-.')
+    plt.legend()
+    plt.title('One-step-ahead rolling predictions (series_1)')
+    plt.tight_layout()
+    plt.savefig('one_step_comparison.png', dpi=150)
+    plt.close()
+
+    # Multi-step direct forecast plot
+    plt.figure(figsize=(10, 4))
+    plt.plot(df.index[:train_size+steps], df['series_1'][:train_size+steps], label='Actual series_1')
+    plt.plot(idx_test, sarima_ms_preds, label='SARIMA multi-step preds')
+    plt.plot(idx_test, ssm_ms_preds, label='SSM multi-step preds')
+    plt.legend()
+    plt.title('Multi-step-ahead forecasts (series_1)')
+    plt.tight_layout()
+    plt.savefig('multi_step_comparison.png', dpi=150)
+    plt.close()
+
+    # Small text report
+    report = []
+    report.append("Project: Advanced Time Series Forecasting with SSM & Kalman Filter")
+    report.append("Data: Multivariate series (2 observed), length={}, train/test split: {:.0f}/{:.0f}".format(n_total, train_size, test_size))
+    report.append("True (simulated) process noise Q_true:\n" + np.array2string(Q_true, precision=4))
+    report.append("True R_true:\n" + np.array2string(R_true, precision=4))
+    report.append("Estimated Q (EM):\n" + np.array2string(Q_est, precision=4))
+    report.append("Estimated R (EM):\n" + np.array2string(R_est, precision=4))
+    report.append("")
+    report.append("One-step results (series_1):")
+    report.append(f"  SARIMA RMSE={sarima_1s_rmse:.4f}, MAE={sarima_1s_mae:.4f}, MAPE={sarima_1s_mape:.2f}%")
+    report.append(f"  SSM-KF RMSE={ssm_1s_rmse:.4f}, MAE={ssm_1s_mae:.4f}, MAPE={ssm_1s_mape:.2f}%")
+    report.append("Multi-step results (series_1):")
+    report.append(f"  SARIMA RMSE={sarima_ms_rmse:.4f}, MAE={sarima_ms_mae:.4f}, MAPE={sarima_ms_mape:.2f}%")
+    report.append(f"  SSM-KF RMSE={ssm_ms_rmse:.4f}, MAE={ssm_ms_mae:.4f}, MAPE={ssm_ms_mape:.2f}%")
+    report.append("")
+    report.append("Notes:")
+    report.append("- SARIMA was fitted only on series_1 as a univariate benchmark.")
+    report.append("- The SSM uses both observed series to estimate a shared latent state.")
+    report.append("- EM estimated Q and R from training data; the Kalman Filter + RTS smoother were implemented from scratch.")
+    report.append("- Time and accuracy trade-offs are printed above. For more thorough benchmarks, repeat with multiple seeds and cross-validation.")
+    with open('project_report.txt', 'w') as f:
+        f.write("\n".join(report))
+
+    print("\nSaved: generated_data.png, one_step_comparison.png, multi_step_comparison.png, project_report.txt")
+    print("Experiment finished.")
+
+if __name__ == "__main__":
+    run_experiment()
